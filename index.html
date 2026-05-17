@@ -1,0 +1,1101 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc } from 'firebase/firestore';
+import { format, parseISO, startOfWeek, endOfWeek, isWithinInterval } from 'date-fns';
+import { 
+  Activity, Book, Clock, FileText, Plus, Trash2, Edit2, 
+  Calendar as CalendarIcon, Save, X, Paperclip, BarChart2,
+  Sparkles, Wand2, Brain, FileSpreadsheet, Copy, Check, Info, RefreshCw
+} from 'lucide-react';
+
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+let app;
+let auth;
+let db;
+
+try {
+  app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+} catch (error) {
+  console.error("Firebase initialization error:", error);
+}
+
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'homeschool-tracker-default';
+
+// Predefined Subjects
+const SUBJECTS = [
+  'Math',
+  'Language Arts',
+  'Science',
+  'History/Social Studies',
+  'Art',
+  'Music',
+  'Physical Education',
+  'Other'
+];
+
+const GRADE_LEVELS = [
+  'Kindergarten', '1st Grade', '2nd Grade', '3rd Grade', '4th Grade', 
+  '5th Grade', '6th Grade', '7th Grade', '8th Grade', 'High School (9th-12th)'
+];
+
+export default function HomeschoolTracker() {
+  const [user, setUser] = useState(null);
+  const [activities, setActivities] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState('dashboard'); // dashboard, log, history, ai-assistant
+  const [isAdding, setIsAdding] = useState(false);
+  const [alertMessage, setAlertMessage] = useState(null);
+  
+  // Form State
+  const [formData, setFormData] = useState({
+    date: format(new Date(), 'yyyy-MM-dd'),
+    subject: SUBJECTS[0],
+    durationHours: 1,
+    durationMinutes: 0,
+    description: '',
+    documentUrl: '',
+    documentName: ''
+  });
+  const [editingId, setEditingId] = useState(null);
+
+  // Gemini AI State
+  const [aiSubTab, setAiSubTab] = useState('planner'); // planner, evaluator
+  const [aiGrade, setAiGrade] = useState(GRADE_LEVELS[2]); // Default 2nd Grade
+  const [aiTopic, setAiTopic] = useState('');
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiPlanResult, setAiPlanResult] = useState(null);
+  const [aiEvaluatorResult, setAiEvaluatorResult] = useState('');
+  const [evaluatorPeriod, setEvaluatorPeriod] = useState('This Year');
+  const [isEnhancing, setIsEnhancing] = useState(false);
+  const [copiedStatus, setCopiedStatus] = useState(false);
+
+  const showAlert = (message, type = 'success') => {
+    setAlertMessage({ message, type });
+    setTimeout(() => setAlertMessage(null), 5000);
+  };
+
+  useEffect(() => {
+    if (!auth) {
+      setLoading(false);
+      return;
+    }
+
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Authentication failed:", error);
+        setLoading(false);
+      }
+    };
+
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user || !db) {
+      if (!user && !loading) {
+         setLoading(false);
+      }
+      return;
+    }
+
+    const activitiesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'activities');
+    
+    setLoading(true);
+    const unsubscribe = onSnapshot(activitiesRef, (snapshot) => {
+      const fetchedActivities = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      
+      fetchedActivities.sort((a, b) => new Date(b.date) - new Date(a.date));
+      setActivities(fetchedActivities);
+      setLoading(false);
+    }, (error) => {
+      console.error("Error fetching activities:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const callGeminiAPI = async (prompt, systemInstruction = '', responseSchema = null) => {
+    const apiKey = ""; // Left empty so runtime injects the system key automatically
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+    
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
+    };
+
+    if (responseSchema) {
+      payload.generationConfig = {
+        responseMimeType: "application/json",
+        responseSchema: responseSchema
+      };
+    }
+
+    let delay = 1000;
+    const maxRetries = 3;
+
+    for (let i = 0; i < maxRetries; i++) {
+      try {
+        const response = await fetch(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (response.status === 429) {
+          // Throttled, back off and try again
+          await new Promise(res => setTimeout(res, delay));
+          delay *= 2;
+          continue;
+        }
+
+        if (!response.ok) {
+          throw new Error(`HTTP Error ${response.status}: ${await response.text()}`);
+        }
+
+        const data = await response.json();
+        const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!generatedText) throw new Error("Empty response from Gemini");
+        return generatedText;
+      } catch (error) {
+        if (i === maxRetries - 1) throw error;
+        await new Promise(res => setTimeout(res, delay));
+        delay *= 2;
+      }
+    }
+  };
+
+  const handleEnhanceDescription = async () => {
+    if (!formData.description.trim()) {
+      showAlert("Please enter a basic description or note first before enhancing.", "error");
+      return;
+    }
+
+    setIsEnhancing(true);
+    try {
+      const systemPrompt = "You are an expert educational counselor and homeschool consultant. Your goal is to transform casual, short descriptions of learning activities into professional, academic language suitable for school portfolios and state evaluators. Keep it concise (1-2 sentences), emphasizing core skills, target metrics, or educational goals.";
+      const userPrompt = `Subject: ${formData.subject}\nInformal Activity Description: "${formData.description}"\n\nRewrite this into a professionally-phrased homeschooling achievement sentence suitable for an evaluation portfolio. Do not add metadata, prefixes, quotes, or markdown format. Just return the pure rewritten text.`;
+
+      const enhancedText = await callGeminiAPI(userPrompt, systemPrompt);
+      setFormData(prev => ({ ...prev, description: enhancedText.trim() }));
+      showAlert("Activity description successfully enhanced with professional terms!");
+    } catch (err) {
+      console.error(err);
+      showAlert("Failed to connect to AI assistant. Please try again.", "error");
+    } finally {
+      setIsEnhancing(false);
+    }
+  };
+
+  const handleGenerateLessonPlan = async (e) => {
+    e.preventDefault();
+    if (!aiTopic.trim()) {
+      showAlert("Please write a topic or learning objective.", "error");
+      return;
+    }
+
+    setAiGenerating(true);
+    try {
+      const systemPrompt = "You are a creative, professional curriculum planner who helps homeschool parents design highly educational, interactive lessons. You output structured JSON matching the requested schema.";
+      const userPrompt = `Create a custom homeschool lesson/activity plan for a student in ${aiGrade} on the topic of "${aiTopic}". It must target the subject "${formData.subject}".`;
+
+      const schema = {
+        type: "OBJECT",
+        properties: {
+          title: { type: "STRING", description: "Clear, engaging title for the learning activity" },
+          learningGoal: { type: "STRING", description: "The core educational standard or goal of this lesson" },
+          estimatedMinutes: { type: "NUMBER", description: "Typical duration in minutes (e.g., 45, 60, 90)" },
+          activitySteps: { 
+            type: "ARRAY", 
+            items: { type: "STRING" }, 
+            description: "Step-by-step instructions for the parent/student" 
+          },
+          evaluatorNotes: { type: "STRING", description: "A pre-written portfolio description showing what standard or skill was mastered" }
+        },
+        required: ["title", "learningGoal", "estimatedMinutes", "activitySteps", "evaluatorNotes"]
+      };
+
+      const jsonString = await callGeminiAPI(userPrompt, systemPrompt, schema);
+      const parsedPlan = JSON.parse(jsonString);
+      setAiPlanResult(parsedPlan);
+      showAlert("Lesson plan successfully generated!");
+    } catch (err) {
+      console.error(err);
+      showAlert("Could not generate a lesson plan. Please refine your query or try again.", "error");
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleAddAIPlanToLog = () => {
+    if (!aiPlanResult) return;
+
+    const hours = Math.floor(aiPlanResult.estimatedMinutes / 60);
+    const minutes = aiPlanResult.estimatedMinutes % 60;
+
+    setFormData({
+      date: format(new Date(), 'yyyy-MM-dd'),
+      subject: formData.subject,
+      durationHours: hours,
+      durationMinutes: minutes,
+      description: `Topic: ${aiPlanResult.title}. ${aiPlanResult.evaluatorNotes}`,
+      documentUrl: '',
+      documentName: ''
+    });
+
+    setIsAdding(true);
+    setActiveTab('log');
+    showAlert("Loaded lesson plan details into the log form! Just review and click Save.");
+  };
+
+  const handleGenerateEvaluatorReport = async () => {
+    if (activities.length === 0) {
+      showAlert("No logged activities found. Add some logs before generating a report.", "error");
+      return;
+    }
+
+    setAiGenerating(true);
+    try {
+      // Structure logged activity lists to save context token usage
+      const simplifiedActivities = activities.map(act => ({
+        date: act.date,
+        subject: act.subject,
+        duration: `${act.durationHours}h ${act.durationMinutes}m`,
+        notes: act.description
+      }));
+
+      const systemPrompt = "You are a highly-reputed state homeschool evaluator and curriculum auditor. Your task is to review a portfolio log of educational activities and write a formal, professional, beautifully written Quarterly/Year-End progress audit. The output must focus on student development, variety of subjects, curriculum targets, and verify structural dedication based on logged hours.";
+      
+      const userPrompt = `
+        Please generate a professional Homeschool Progress & Audit Report for the evaluation period of: "${evaluatorPeriod}".
+        Below is the collection of activities that have been logged:
+        ${JSON.stringify(simplifiedActivities)}
+
+        Structure the report with the following clean sections:
+        1. Executive Audit Summary (Evaluation range, overall dedication, total hours)
+        2. Progress & Competencies by Subject (Group major subjects like Math, Science, Language Arts, and describe achievements/skills covered)
+        3. Notable Student Work & Portfolio Highlights
+        4. Formal Evaluator Sign-off Assessment & Recommendation for Promotion
+      `;
+
+      const report = await callGeminiAPI(userPrompt, systemPrompt);
+      setAiEvaluatorResult(report);
+      showAlert("Professional evaluator audit generated successfully!");
+    } catch (err) {
+      console.error(err);
+      showAlert("Could not compile your evaluator report. Please try again.", "error");
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleInputChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const handleSaveActivity = async (e) => {
+    e.preventDefault();
+    if (!user || !db) return;
+
+    const totalMinutes = (parseInt(formData.durationHours) || 0) * 60 + (parseInt(formData.durationMinutes) || 0);
+
+    const activityData = {
+      ...formData,
+      durationHours: parseInt(formData.durationHours) || 0,
+      durationMinutes: parseInt(formData.durationMinutes) || 0,
+      totalMinutes,
+      timestamp: new Date().toISOString()
+    };
+
+    try {
+      const activitiesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'activities');
+      if (editingId) {
+        const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'activities', editingId);
+        await updateDoc(docRef, activityData);
+        showAlert("Activity updated successfully!");
+      } else {
+        await addDoc(activitiesRef, activityData);
+        showAlert("Activity logged successfully!");
+      }
+      
+      setFormData({
+        date: format(new Date(), 'yyyy-MM-dd'),
+        subject: SUBJECTS[0],
+        durationHours: 1,
+        durationMinutes: 0,
+        description: '',
+        documentUrl: '',
+        documentName: ''
+      });
+      setIsAdding(false);
+      setEditingId(null);
+      setActiveTab('history');
+    } catch (error) {
+      console.error("Error saving activity:", error);
+      showAlert("Failed to save activity.", "error");
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!user || !db) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'activities', id);
+      await deleteDoc(docRef);
+      showAlert("Log deleted.");
+    } catch (error) {
+      console.error("Error deleting activity:", error);
+      showAlert("Could not delete activity.", "error");
+    }
+  };
+
+  const handleEdit = (activity) => {
+    setFormData({
+      date: activity.date,
+      subject: activity.subject,
+      durationHours: activity.durationHours,
+      durationMinutes: activity.durationMinutes,
+      description: activity.description,
+      documentUrl: activity.documentUrl || '',
+      documentName: activity.documentName || ''
+    });
+    setEditingId(activity.id);
+    setIsAdding(true);
+    setActiveTab('log');
+  };
+
+  const copyToClipboard = (text) => {
+    navigator.clipboard.writeText(text);
+    setCopiedStatus(true);
+    setTimeout(() => setCopiedStatus(false), 2000);
+    showAlert("Copied to clipboard!");
+  };
+
+  const calculateStats = () => {
+    let totalMinutesAllTime = 0;
+    const subjectMinutes = {};
+    const today = new Date();
+    const startOfCurrentWeek = startOfWeek(today, { weekStartsOn: 1 });
+    const endOfCurrentWeek = endOfWeek(today, { weekStartsOn: 1 });
+    let totalMinutesThisWeek = 0;
+
+    activities.forEach(activity => {
+      totalMinutesAllTime += activity.totalMinutes;
+      
+      if (!subjectMinutes[activity.subject]) {
+        subjectMinutes[activity.subject] = 0;
+      }
+      subjectMinutes[activity.subject] += activity.totalMinutes;
+
+      const activityDate = parseISO(activity.date);
+      if (isWithinInterval(activityDate, { start: startOfCurrentWeek, end: endOfCurrentWeek })) {
+        totalMinutesThisWeek += activity.totalMinutes;
+      }
+    });
+
+    const formatHours = (minutes) => {
+      const h = Math.floor(minutes / 60);
+      const m = minutes % 60;
+      return `${h}h ${m}m`;
+    };
+
+    return {
+      totalTime: formatHours(totalMinutesAllTime),
+      thisWeekTime: formatHours(totalMinutesThisWeek),
+      subjectBreakdown: Object.entries(subjectMinutes).map(([subject, mins]) => ({
+        subject,
+        time: formatHours(mins),
+        rawMinutes: mins
+      })).sort((a, b) => b.rawMinutes - a.rawMinutes)
+    };
+  };
+
+  const stats = calculateStats();
+
+  const renderDashboard = () => (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
+          <div className="flex items-center gap-3 mb-2">
+            <Clock className="w-5 h-5 text-indigo-500" />
+            <h3 className="text-lg font-semibold text-slate-700">Total Hours Logged</h3>
+          </div>
+          <p className="text-3xl font-bold text-slate-900">{stats.totalTime}</p>
+          <p className="text-sm text-slate-500 mt-1">All time academic tracking</p>
+        </div>
+        <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
+          <div className="flex items-center gap-3 mb-2">
+            <CalendarIcon className="w-5 h-5 text-emerald-500" />
+            <h3 className="text-lg font-semibold text-slate-700">This Week</h3>
+          </div>
+          <p className="text-3xl font-bold text-slate-900">{stats.thisWeekTime}</p>
+          <p className="text-sm text-slate-500 mt-1">Monday - Sunday</p>
+        </div>
+      </div>
+
+      <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
+        <div className="flex justify-between items-center mb-4">
+          <div className="flex items-center gap-3">
+            <BarChart2 className="w-5 h-5 text-blue-500" />
+            <h3 className="text-lg font-semibold text-slate-700">Hours by Subject</h3>
+          </div>
+          <span className="text-xs text-slate-400">Auto-calculated from logged logs</span>
+        </div>
+        {stats.subjectBreakdown.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {stats.subjectBreakdown.map(stat => (
+              <div key={stat.subject} className="flex justify-between items-center p-3 bg-slate-50 rounded-lg border border-slate-100">
+                <span className="font-medium text-slate-700">{stat.subject}</span>
+                <span className="text-slate-600 font-semibold bg-white px-3 py-1 rounded-md border border-slate-200 shadow-sm">{stat.time}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-slate-500 text-center py-8">No learning logs completed yet.</p>
+        )}
+      </div>
+
+      {/* Quick Access Helper Prompt Banner */}
+      <div className="bg-indigo-50 border border-indigo-100 p-6 rounded-xl flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
+        <div className="space-y-1">
+          <h4 className="text-indigo-900 font-semibold flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-indigo-500" />
+            Stuck on lesson planning or portfolio organization?
+          </h4>
+          <p className="text-indigo-700 text-sm max-w-2xl">
+            Access our Gemini AI integrations to draft interactive curriculum lessons for any age, enhance regular notes into state standards, or draft structural audit reports.
+          </p>
+        </div>
+        <button
+          onClick={() => { setActiveTab('ai-assistant'); setIsAdding(false); }}
+          className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm px-4 py-2 rounded-lg shadow-sm transition-colors shrink-0"
+        >
+          Open AI Assistant
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderLogForm = () => (
+    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
+      <div className="flex justify-between items-center mb-6">
+        <h2 className="text-xl font-bold text-slate-800">
+          {editingId ? 'Edit Activity' : 'Log New Activity'}
+        </h2>
+        {isAdding && (
+          <button 
+            onClick={() => {
+              setIsAdding(false);
+              setEditingId(null);
+              setActiveTab('history');
+            }}
+            className="p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        )}
+      </div>
+
+      <form onSubmit={handleSaveActivity} className="space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Date</label>
+            <input
+              type="date"
+              name="date"
+              value={formData.date}
+              onChange={handleInputChange}
+              required
+              className="w-full p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Subject</label>
+            <select
+              name="subject"
+              value={formData.subject}
+              onChange={handleInputChange}
+              required
+              className="w-full p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            >
+              {SUBJECTS.map(sub => (
+                <option key={sub} value={sub}>{sub}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-slate-700 mb-1">Duration</label>
+          <div className="flex gap-4">
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                name="durationHours"
+                value={formData.durationHours}
+                onChange={handleInputChange}
+                min="0"
+                className="w-24 p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+              <span className="text-slate-600 text-sm">hrs</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                name="durationMinutes"
+                value={formData.durationMinutes}
+                onChange={handleInputChange}
+                min="0"
+                max="59"
+                className="w-24 p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+              <span className="text-slate-600 text-sm">mins</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between items-center mb-1">
+            <label className="block text-sm font-medium text-slate-700">Description / Notes</label>
+            <button
+              type="button"
+              onClick={handleEnhanceDescription}
+              disabled={isEnhancing}
+              className="inline-flex items-center gap-1.5 text-xs text-indigo-700 font-medium bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 px-2.5 py-1 rounded-md transition-colors disabled:opacity-50"
+              title="Click to automatically turn informal notes into highly professional educational milestones"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              {isEnhancing ? 'Enhancing with AI...' : 'Enhance with AI'}
+            </button>
+          </div>
+          <textarea
+            name="description"
+            value={formData.description}
+            onChange={handleInputChange}
+            rows="3"
+            placeholder="E.g., We worked on multiplication tables and did a quick practice quiz. (Tip: Try 'Enhance with AI' to upgrade these notes for evaluators!)"
+            className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 resize-none text-slate-800"
+          ></textarea>
+        </div>
+
+        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-slate-700">
+            <Paperclip className="w-4 h-4 text-slate-500" />
+            <span>Attach Document Link (for Evaluator review)</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <input
+                type="text"
+                name="documentName"
+                value={formData.documentName}
+                onChange={handleInputChange}
+                placeholder="Document Name (e.g., Fraction Worksheet)"
+                className="w-full p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+            <div>
+              <input
+                type="url"
+                name="documentUrl"
+                value={formData.documentUrl}
+                onChange={handleInputChange}
+                placeholder="URL (Google Drive, Dropbox, shared cloud link)"
+                className="w-full p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+          </div>
+          <p className="text-xs text-slate-500">
+            Store scanned files or student portfolios in a cloud folder and paste the URL here. Your evaluator can instantly view the linked progress document.
+          </p>
+        </div>
+
+        <div className="flex justify-end pt-4 gap-3">
+          {editingId && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingId(null);
+                setFormData({
+                  date: format(new Date(), 'yyyy-MM-dd'),
+                  subject: SUBJECTS[0],
+                  durationHours: 1,
+                  durationMinutes: 0,
+                  description: '',
+                  documentUrl: '',
+                  documentName: ''
+                });
+                setIsAdding(false);
+                setActiveTab('history');
+              }}
+              className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-5 py-2.5 rounded-lg transition-colors font-medium text-sm"
+            >
+              Cancel
+            </button>
+          )}
+          <button
+            type="submit"
+            className="flex items-center gap-2 bg-indigo-600 text-white px-6 py-2.5 rounded-lg hover:bg-indigo-700 transition-colors focus:ring-4 focus:ring-indigo-100 font-medium text-sm"
+          >
+            <Save className="w-4 h-4" />
+            {editingId ? 'Update Activity' : 'Save Activity'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  const renderHistory = () => (
+    <div className="space-y-4">
+      {activities.length === 0 ? (
+        <div className="text-center py-12 bg-white rounded-xl border border-slate-200 shadow-sm">
+          <Book className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+          <h3 className="text-lg font-medium text-slate-900">No activities yet</h3>
+          <p className="text-slate-500 mt-1 mb-4">Start tracking your homeschool journey.</p>
+          <button
+            onClick={() => { setActiveTab('log'); setIsAdding(true); }}
+            className="inline-flex items-center gap-2 bg-indigo-50 text-indigo-700 px-4 py-2 rounded-lg hover:bg-indigo-100 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Log First Activity
+          </button>
+        </div>
+      ) : (
+        activities.map(activity => (
+          <div key={activity.id} className="bg-white p-5 rounded-xl shadow-sm border border-slate-200 hover:border-slate-300 transition-colors">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+              <div className="flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-800 text-base">{activity.subject}</span>
+                  <span className="text-xs font-semibold bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-full border border-indigo-100">
+                    {format(parseISO(activity.date), 'MMM d, yyyy')}
+                  </span>
+                </div>
+                {activity.description && (
+                  <p className="text-slate-600 text-sm whitespace-pre-wrap">{activity.description}</p>
+                )}
+                
+                {activity.documentUrl && (
+                  <div className="pt-1">
+                     <a 
+                      href={activity.documentUrl} 
+                      target="_blank" 
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-50 text-emerald-700 px-2.5 py-1.5 rounded-lg border border-emerald-100 hover:bg-emerald-100 transition-colors"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      {activity.documentName || 'View Attached Document'}
+                    </a>
+                  </div>
+                )}
+              </div>
+              
+              <div className="flex items-center gap-4 w-full md:w-auto justify-between md:justify-end border-t border-slate-100 pt-3 md:pt-0 md:border-0">
+                <div className="text-right">
+                  <span className="text-sm font-semibold text-slate-800 bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200">
+                    {activity.durationHours}h {activity.durationMinutes}m
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => handleEdit(activity)}
+                    className="p-2 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                    title="Edit Log"
+                  >
+                    <Edit2 className="w-4.5 h-4.5" />
+                  </button>
+                  <button
+                    onClick={() => {
+                      if(window.confirm('Are you sure you want to delete this activity log?')) {
+                        handleDelete(activity.id);
+                      }
+                    }}
+                    className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                    title="Delete Log"
+                  >
+                    <Trash2 className="w-4.5 h-4.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  const renderAIAssistant = () => (
+    <div className="space-y-6">
+      {/* Tab Selectors inside AI Assistant */}
+      <div className="flex border-b border-slate-200">
+        <button
+          onClick={() => setAiSubTab('planner')}
+          className={`px-4 py-2.5 font-medium text-sm border-b-2 transition-all flex items-center gap-2 ${
+            aiSubTab === 'planner'
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-500 hover:text-slate-700'
+          }`}
+        >
+          <Brain className="w-4 h-4" />
+          AI Lesson Planner
+        </button>
+        <button
+          onClick={() => setAiSubTab('evaluator')}
+          className={`px-4 py-2.5 font-medium text-sm border-b-2 transition-all flex items-center gap-2 ${
+            aiSubTab === 'evaluator'
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-500 hover:text-slate-700'
+          }`}
+        >
+          <FileSpreadsheet className="w-4 h-4" />
+          AI Evaluator Progress Report
+        </button>
+      </div>
+
+      {/* SUBTAB: Planner */}
+      {aiSubTab === 'planner' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form onSubmit={handleGenerateLessonPlan} className="lg:col-span-5 bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+              <Sparkles className="text-indigo-600 w-5 h-5" />
+              Generate Lesson Ideas
+            </h3>
+            <p className="text-xs text-slate-500">
+              Input what you want to teach, and Gemini will create interactive activities, objectives, and ready-to-use logging notes tailored to your student.
+            </p>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Target Subject</label>
+              <select
+                name="subject"
+                value={formData.subject}
+                onChange={handleInputChange}
+                className="w-full p-2.5 border border-slate-300 rounded-lg text-sm"
+              >
+                {SUBJECTS.map(sub => (
+                  <option key={sub} value={sub}>{sub}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Student Grade Level</label>
+              <select
+                value={aiGrade}
+                onChange={(e) => setAiGrade(e.target.value)}
+                className="w-full p-2.5 border border-slate-300 rounded-lg text-sm"
+              >
+                {GRADE_LEVELS.map(g => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Topic / Keywords</label>
+              <textarea
+                value={aiTopic}
+                onChange={(e) => setAiTopic(e.target.value)}
+                rows="3"
+                placeholder="E.g., Photosynthesis and plant cells, Roman Empire, fractions with unequal denominators..."
+                className="w-full p-2.5 border border-slate-300 rounded-lg text-sm resize-none"
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={aiGenerating}
+              className="w-full flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white font-medium py-2.5 px-4 rounded-lg shadow-sm transition-colors text-sm"
+            >
+              <RefreshCw className={`w-4 h-4 ${aiGenerating ? 'animate-spin' : ''}`} />
+              {aiGenerating ? 'Generating curriculum...' : 'Generate Plan'}
+            </button>
+          </form>
+
+          {/* Result view */}
+          <div className="lg:col-span-7 space-y-4">
+            {aiPlanResult ? (
+              <div className="bg-white p-6 rounded-xl border border-indigo-200 shadow-sm space-y-4 relative overflow-hidden">
+                <div className="absolute top-0 right-0 bg-indigo-50 text-indigo-700 text-xs px-3 py-1 font-bold rounded-bl-lg flex items-center gap-1 border-l border-b border-indigo-100">
+                  <Sparkles className="w-3 h-3" />
+                  Gemini Generated
+                </div>
+
+                <div>
+                  <h4 className="text-xl font-extrabold text-slate-900 pr-24">{aiPlanResult.title}</h4>
+                  <p className="text-xs text-slate-500 mt-1">Suggested Time: <span className="font-semibold text-indigo-600">{aiPlanResult.estimatedMinutes} minutes</span></p>
+                </div>
+
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-500">Learning Objective</h5>
+                  <p className="text-slate-700 text-sm mt-0.5">{aiPlanResult.learningGoal}</p>
+                </div>
+
+                <div>
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">Interactive Steps</h5>
+                  <ol className="list-decimal pl-5 text-sm text-slate-600 space-y-1">
+                    {aiPlanResult.activitySteps.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                </div>
+
+                <div className="p-3 bg-indigo-50/50 border border-indigo-100 rounded-lg">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-indigo-700">Pre-Written Portfolio Log Text</h5>
+                  <p className="text-slate-700 text-sm mt-0.5 italic">"{aiPlanResult.evaluatorNotes}"</p>
+                </div>
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    onClick={handleAddAIPlanToLog}
+                    className="flex-1 inline-flex justify-center items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 rounded-lg text-sm transition-colors"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Load Into Form to Log Activity
+                  </button>
+                  <button
+                    onClick={() => copyToClipboard(`${aiPlanResult.title}\nObjective: ${aiPlanResult.learningGoal}\nNotes: ${aiPlanResult.evaluatorNotes}`)}
+                    className="inline-flex justify-center items-center gap-2 border border-slate-300 hover:bg-slate-50 text-slate-700 font-medium px-4 py-2 rounded-lg text-sm transition-colors"
+                  >
+                    {copiedStatus ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+                    Copy Text
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center p-8 bg-slate-50 rounded-xl border border-dashed border-slate-300 text-center text-slate-500">
+                <Brain className="w-12 h-12 text-slate-300 mb-3" />
+                <h4 className="font-medium text-slate-700">No Lesson Generated Yet</h4>
+                <p className="text-xs max-w-sm mt-1 text-slate-400">
+                  Select a grade, input a topic on the left panel, and the AI assistant will generate step-by-step teaching guidelines here.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB: Evaluator Report */}
+      {aiSubTab === 'evaluator' && (
+        <div className="space-y-6">
+          <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                  <FileSpreadsheet className="text-emerald-600 w-5 h-5" />
+                  Generate Portfolio Summary Report
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Compiles, audits, and formats all your logged hours, dates, and subjects into a rigorous professional summary designed to satisfy state evaluation parameters.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <select
+                  value={evaluatorPeriod}
+                  onChange={(e) => setEvaluatorPeriod(e.target.value)}
+                  className="p-2 border border-slate-300 rounded-lg text-sm font-medium bg-white"
+                >
+                  <option value="This Year">Entire Year Log</option>
+                  <option value="Quarter 1">Quarter 1 Only</option>
+                  <option value="Quarter 2">Quarter 2 Only</option>
+                  <option value="Quarter 3">Quarter 3 Only</option>
+                  <option value="Quarter 4">Quarter 4 Only</option>
+                </select>
+
+                <button
+                  onClick={handleGenerateEvaluatorReport}
+                  disabled={aiGenerating || activities.length === 0}
+                  className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white font-medium py-2 px-4 rounded-lg text-sm flex items-center gap-2 shadow-sm transition-colors"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  {aiGenerating ? 'Generating...' : 'Compile Audit'}
+                </button>
+              </div>
+            </div>
+
+            {activities.length === 0 && (
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-start gap-2.5 text-amber-800 text-xs">
+                <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>You do not have any logged activities yet. To generate an audit report, navigate to "Log Activity" or import past dates.</span>
+              </div>
+            )}
+          </div>
+
+          {aiEvaluatorResult ? (
+            <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4 relative">
+              <div className="flex justify-between items-center border-b border-slate-200 pb-3">
+                <h4 className="text-md font-bold text-slate-800 uppercase tracking-wide">Evaluator Portfolio Audit Document</h4>
+                <button
+                  onClick={() => copyToClipboard(aiEvaluatorResult)}
+                  className="inline-flex items-center gap-1.5 text-xs text-slate-600 font-medium hover:bg-slate-100 border border-slate-200 px-3 py-1.5 rounded-md transition-colors"
+                >
+                  {copiedStatus ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  Copy Complete Report
+                </button>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-150 p-6 rounded-lg text-slate-800 text-sm whitespace-pre-wrap leading-relaxed max-h-[500px] overflow-y-auto font-serif">
+                {aiEvaluatorResult}
+              </div>
+
+              <div className="text-center text-xs text-slate-400">
+                This report can be printed or copied into your state portfolio submission.
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center py-12 bg-slate-50 rounded-xl border border-dashed border-slate-300 text-center text-slate-500">
+              <FileSpreadsheet className="w-12 h-12 text-slate-300 mb-3" />
+              <h4 className="font-medium text-slate-700 font-sans">No Report Prepared</h4>
+              <p className="text-xs max-w-sm mt-1 text-slate-400 font-sans">
+                Review your logs and click "Compile Audit" above to aggregate your homeschool data into a formatted presentation document.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="text-center space-y-4">
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mx-auto"></div>
+          <p className="text-slate-500 text-sm font-medium">Securing your homeschool session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
+        <div className="bg-white p-8 rounded-2xl shadow-sm border border-slate-200 text-center max-w-md w-full">
+          <Book className="w-16 h-16 text-indigo-500 mx-auto mb-4 animate-bounce" />
+          <h1 className="text-2xl font-bold text-slate-900 mb-2">Homeschool Tracker</h1>
+          <p className="text-slate-600 mb-6 text-sm">Connecting to your secure cloud database workspace...</p>
+          <div className="animate-pulse flex justify-center">
+             <div className="h-2 w-24 bg-indigo-200 rounded"></div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans">
+      {/* Alert Messaging Center */}
+      {alertMessage && (
+        <div className={`fixed bottom-4 right-4 z-50 p-4 rounded-xl border shadow-lg max-w-md animate-in slide-in-from-bottom-5 duration-350 ${
+          alertMessage.type === 'error' 
+            ? 'bg-red-50 text-red-800 border-red-200' 
+            : 'bg-indigo-50 text-indigo-900 border-indigo-200'
+        }`}>
+          <div className="flex items-center gap-2">
+            <Sparkles className={`w-5 h-5 ${alertMessage.type === 'error' ? 'text-red-500' : 'text-indigo-600'}`} />
+            <span className="text-sm font-semibold">{alertMessage.message}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Header Navigation */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between items-center h-16">
+            <div className="flex items-center gap-2">
+              <div className="bg-indigo-600 p-2 rounded-lg">
+                <Book className="w-5 h-5 text-white" />
+              </div>
+              <h1 className="text-xl font-extrabold text-slate-900">Homeschool Tracker</h1>
+            </div>
+            
+            {/* Mobile Actions */}
+            <button
+              onClick={() => { setActiveTab('log'); setIsAdding(true); }}
+              className="md:hidden p-2 bg-indigo-600 text-white rounded-full hover:bg-indigo-700 shadow-sm"
+            >
+              <Plus className="w-5 h-5" />
+            </button>
+
+            {/* Desktop Actions */}
+            <button
+              onClick={() => { setActiveTab('log'); setIsAdding(true); }}
+              className="hidden md:flex items-center gap-2 bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition-colors shadow-sm font-semibold text-sm"
+            >
+              <Plus className="w-4 h-4" />
+              Log Activity
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Container */}
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        {/* Navigation Tabs */}
+        <div className="flex space-x-1 bg-slate-200/50 p-1 rounded-xl mb-8 w-full md:w-fit overflow-x-auto">
+          <button
+            onClick={() => { setActiveTab('dashboard'); setIsAdding(false); }}
+            className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'dashboard' && !isAdding
+                ? 'bg-white text-indigo-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+            }`}
+          >
+            <Activity className="w-4 h-4" />
+            Dashboard
+          </button>
+          <button
+            onClick={() => { setActiveTab('history'); setIsAdding(false); }}
+            className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'history' && !isAdding
+                ? 'bg-white text-indigo-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            History Log
+          </button>
+          <button
+            onClick={() => { setActiveTab('ai-assistant'); setIsAdding(false); }}
+            className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'ai-assistant' && !isAdding
+                ? 'bg-white text-indigo-700 shadow-sm border border-indigo-100'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-indigo-50/50'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-indigo-500 animate-pulse" />
+            AI Assistant
+          </button>
+        </div>
+
+        {/* Dynamic Content Frame */}
+        <div className="animate-in fade-in slide-in-from-bottom-4 duration-300">
+          {(activeTab === 'log' || isAdding) && renderLogForm()}
+          {activeTab === 'dashboard' && !isAdding && renderDashboard()}
+          {activeTab === 'history' && !isAdding && renderHistory()}
+          {activeTab === 'ai-assistant' && !isAdding && renderAIAssistant()}
+        </div>
+      </main>
+    </div>
+  );
+}
